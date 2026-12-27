@@ -67,6 +67,39 @@ def http_json(method: str, url: str, payload=None, api_key: str | None = None):
     idempotency key, so a repeated send answers the first order instead
     of placing a second one.
     """
+    # requests handles these venues' chunked/gzip bodies reliably where
+    # urllib short-reads; fall through to urllib when it is unavailable.
+    try:
+        import requests
+    except ImportError:
+        requests = None
+    if requests is not None:
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "nusantara-perp-desk/1.0"}
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+        last_error = None
+        for attempt in range(4):
+            try:
+                resp = requests.request(method, url, json=payload,
+                                        headers=headers, timeout=30)
+                if resp.status_code in (429, 502, 503, 504) and attempt < 3:
+                    last_error = RuntimeError(f"HTTP {resp.status_code}")
+                    time.sleep(2 ** attempt)
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"{method} {url} -> HTTP {resp.status_code}: "
+                        f"{resp.text[:400]}")
+                return resp.json() if resp.content else {}
+            except RuntimeError:
+                raise
+            except Exception as error:
+                last_error = error
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** attempt)
+        raise RuntimeError(f"{method} {url} failed: {last_error}")
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     last_error: Exception | None = None
     for attempt in range(4):
@@ -312,7 +345,12 @@ def plan_orders(weights, held, prices, equity):
 
 def place_order(api_key: str, commit8: str, counter: int, coin: str,
                 delta_usd: float, price: float) -> dict:
-    qty = abs(delta_usd) / price
+    # Venue qty increments: BTC 0.0001, ETH 0.001, SOL 0.01 — round down
+    # to a whole step or the order is refused (qty_increment).
+    step = {"BTC": 0.0001, "ETH": 0.001, "SOL": 0.01}[coin]
+    qty = math.floor(abs(delta_usd) / price / step) * step
+    if qty <= 0:
+        raise RuntimeError(f"{coin} delta too small for one qty step")
     order = {
         "client_order_id": f"mf1.{commit8}.{counter}",
         "symbol": f"{coin}-PERP.HYPERLIQUID",
